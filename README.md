@@ -180,9 +180,27 @@ and the Secret before installing the driver.
 kubectl apply -f deploy/namespace.yaml
 ```
 
-Create a file `ibm-cloud-credentials.yaml` with an API key:
+Create a file `ibm-cloud-secrets.yaml` with an API key:
 
 ```yaml
+apiVersion: v1
+stringData:
+  slclient.toml: |
+    [server]
+    debug_trace = false
+    [vpc]
+    encryption = false
+    g2_token_exchange_endpoint_url = "https://iam.cloud.ibm.com"
+    g2_riaas_endpoint_url = "https://us-south.iaas.cloud.ibm.com:443"
+    g2_riaas_endpoint_private_url = "https://us-south.private.iaas.cloud.ibm.com"
+    g2_resource_group_id = "<RESOURCE_GROUP_ID>"
+    provider_type = "g2"
+kind: Secret
+metadata:
+  name: storage-secret-store
+  namespace: caa-csi-block
+type: Opaque
+---
 apiVersion: v1
 kind: Secret
 metadata:
@@ -192,7 +210,7 @@ type: Opaque
 stringData:
   ibm-credentials.env: |
     IBMCLOUD_AUTHTYPE=iam
-    IBMCLOUD_APIKEY=<your-api-key>
+    IBMCLOUD_APIKEY=<IAM_APIKEY>
 ```
 
 Then apply it:
