@@ -234,6 +234,21 @@ func TestCreateVolumeFromSnapshot(t *testing.T) {
 	if err != nil || again.Path != info.Path || s.creates != creates {
 		t.Fatalf("retry: %+v %v", again, err)
 	}
+
+	// Requesting an existing volume with a different snapshot or missing snapshot must fail.
+	if _, err := p.CreateSnapshot(context.TODO(), "pvc-src", "snap-2"); err != nil {
+		t.Fatal(err)
+	}
+	markReady(s)
+	if _, err := p.CreateVolumeFromSnapshot(context.TODO(), "pvc-restored", "snap-2", 20*gib); !errors.Is(err, caa.ErrVolumeAlreadyExists) {
+		t.Fatalf("expected ErrVolumeAlreadyExists for different snapshot source, got %v", err)
+	}
+	if _, err := p.CreateVolumeFromSnapshot(context.TODO(), "pvc-restored", "missing-snap", 20*gib); err == nil {
+		t.Fatal("expected failure when snapshot does not exist, even if target volume already exists")
+	}
+	if _, err := p.CreateVolume(context.TODO(), "pvc-restored", 20*gib); !errors.Is(err, caa.ErrVolumeAlreadyExists) {
+		t.Fatalf("expected ErrVolumeAlreadyExists when creating empty volume over restored volume, got %v", err)
+	}
 }
 
 func TestCreateVolumeFromVolume(t *testing.T) {
@@ -255,6 +270,20 @@ func TestCreateVolumeFromVolume(t *testing.T) {
 	if _, err := p.CreateVolumeFromVolume(context.TODO(), "pvc-clone", "pvc-src", 20*gib); err != nil ||
 		s.creates != creates || snaps(s).snapshotCreates != 1 {
 		t.Fatalf("clone retry must not repeat work: %v", err)
+	}
+
+	// Requesting an existing cloned volume with a different source volume or missing source must fail.
+	if _, err := p.CreateVolume(context.TODO(), "pvc-src2", 20*gib); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.CreateVolumeFromVolume(context.TODO(), "pvc-clone", "pvc-src2", 20*gib); !errors.Is(err, caa.ErrVolumeAlreadyExists) {
+		t.Fatalf("expected ErrVolumeAlreadyExists for different source volume, got %v", err)
+	}
+	if _, err := p.CreateVolumeFromVolume(context.TODO(), "pvc-clone", "pvc-missing", 20*gib); !errors.Is(err, caa.ErrVolumeNotFound) {
+		t.Fatalf("expected ErrVolumeNotFound for missing source volume, got %v", err)
+	}
+	if _, err := p.CreateVolume(context.TODO(), "pvc-clone", 20*gib); !errors.Is(err, caa.ErrVolumeAlreadyExists) {
+		t.Fatalf("expected ErrVolumeAlreadyExists when creating empty volume over cloned volume, got %v", err)
 	}
 }
 

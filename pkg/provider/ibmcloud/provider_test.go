@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/IBM/ibmcloud-volume-interface/lib/provider"
+	providerError "github.com/IBM/ibmcloud-volume-interface/lib/utils"
 	vpcProvider "github.com/IBM/ibmcloud-volume-vpc/block/provider"
 	"github.com/IBM/ibmcloud-volume-vpc/common/vpcclient/models"
 	caa "github.com/confidential-devhub/caa-csi-block-driver/pkg/provider"
@@ -22,6 +23,7 @@ type fakeSession struct {
 	fakeSnapshots
 	volumes            []*provider.Volume
 	listErr, createErr error
+	getVolumeErr       error
 	createResult       func(provider.Volume) *provider.Volume
 	pages              map[string]*provider.VolumeList
 	creates, deletes   int
@@ -140,6 +142,9 @@ func (s *fakeSession) DeleteVolume(v *provider.Volume) error {
 }
 
 func (s *fakeSession) GetVolume(id string) (*provider.Volume, error) {
+	if s.getVolumeErr != nil {
+		return nil, s.getVolumeErr
+	}
 	for _, v := range s.volumes {
 		if v.VolumeID == id {
 			return v, nil
@@ -257,6 +262,36 @@ func TestDeleteUsesConfiguredNativeIDWithDuplicateNames(t *testing.T) {
 	}
 	if s.lastFilters != nil {
 		t.Fatalf("delete unexpectedly fell back to name lookup: %v", s.lastFilters)
+	}
+}
+
+func TestDeleteWithRecordedNativeIDLookupErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		err         error
+		wantSuccess bool
+	}{
+		{"genuine not found", providerError.Message{Code: "VolumeIDNotFound", RC: 404, BackendError: "Code:volume_id_not_found"}, true},
+		{"transport failure", errors.New("connection refused"), false},
+		{"masked failure", providerError.Message{Code: "VolumeIDNotFound", RC: 404, BackendError: "Code:internal_error, Description:timeout"}, false},
+		{"auth failure", providerError.Message{Code: "VolumeIDNotFound", RC: 404, BackendError: "Code:authentication_failure, Description:invalid token"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, s := testProvider(t)
+			p.config.VolumeID = "r006-recorded-id"
+			s.getVolumeErr = tc.err
+
+			err := p.DeleteVolume(context.TODO(), "pvc-test")
+			if tc.wantSuccess {
+				if err != nil {
+					t.Fatalf("expected delete success for genuine absence, got: %v", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("delete reported success on %s error %v", tc.name, tc.err)
+			}
+		})
 	}
 }
 
