@@ -19,15 +19,16 @@ The following applies to every provider:
 
 - The manifests and Helm chart deploy the `csi-provisioner` and
   `node-driver-registrar` sidecars. The IBM Cloud VPC manifests also deploy
-  `csi-snapshotter`, because it is the only provider that implements
-  snapshots. `csi-resizer` is not deployed for any provider, so volume
-  expansion is not available.
+  `csi-snapshotter`; the other providers' manifests do not, so snapshots are
+  only usable on IBM Cloud VPC today. `csi-resizer` is not deployed for any
+  provider, so volume expansion is not available.
+- The Helm chart supports AWS, Azure and Libvirt. IBM Cloud VPC is installed
+  with the manifests.
 - `ControllerPublishVolume` / `ControllerUnpublishVolume` are not implemented by
   design: CAA attaches disks through the cloud API.
 - `ListVolumes`, `GetCapacity`, `ModifyVolume` and the group controller service
   are not implemented.
 
-  
 ## Architecture
 
 ```
@@ -172,17 +173,33 @@ kubectl apply -f deploy/storageclass-libvirt.yaml
 
 ### IBM Cloud VPC
 
-The IBM Cloud provider authenticates with credentials you provide in a Secret
-named `ibm-cloud-credentials` in the driver's namespace. Create the namespace
-and the Secret before installing the driver.
+Create the namespace and the secrets before installing the driver.
 
 ```bash
 kubectl apply -f deploy/namespace.yaml
 ```
 
-Create a file `ibm-cloud-credentials.yaml` with an API key:
+Create a file `ibm-cloud-secrets.yaml` with an API key:
 
 ```yaml
+apiVersion: v1
+stringData:
+  slclient.toml: |
+    [server]
+    debug_trace = false
+    [vpc]
+    encryption = false
+    g2_token_exchange_endpoint_url = "https://iam.cloud.ibm.com"
+    g2_riaas_endpoint_url = "https://us-south.iaas.cloud.ibm.com:443"
+    g2_riaas_endpoint_private_url = "https://us-south.private.iaas.cloud.ibm.com"
+    g2_resource_group_id = "<RESOURCE_GROUP_ID>"
+    provider_type = "g2"
+kind: Secret
+metadata:
+  name: storage-secret-store
+  namespace: caa-csi-block
+type: Opaque
+---
 apiVersion: v1
 kind: Secret
 metadata:
@@ -192,13 +209,13 @@ type: Opaque
 stringData:
   ibm-credentials.env: |
     IBMCLOUD_AUTHTYPE=iam
-    IBMCLOUD_APIKEY=<your-api-key>
+    IBMCLOUD_APIKEY=<IAM_APIKEY>
 ```
 
 Then apply it:
 
 ```bash
-kubectl apply -f ibm-cloud-credentials.yaml
+kubectl apply -f ibm-cloud-secrets.yaml
 ```
 
 | Line | Value |
@@ -209,9 +226,9 @@ kubectl apply -f ibm-cloud-credentials.yaml
 The API key needs permission to manage VPC block storage
 volumes and snapshots in the resource group you use.
 
-#### Install with manifests
+#### Install
 
-After creating the Secret above:
+After creating the Secrets above:
 
 ```bash
 kubectl apply -f deploy/rbac.yaml
@@ -232,7 +249,7 @@ kubectl apply -f deploy/storageclass-ibmcloud.yaml
 |-----|-------------|---------|
 | `profile` | VPC storage profile: `general-purpose`, `5iops-tier`, `10iops-tier`, `custom`, `sdp` | `general-purpose` |
 | `region` | Region for volumes | `us-south` |
-| `zone` | Availability zone; must belong to `region` and be the zone CAA creates PodVMs in | `us-south-1` |
+| `zone` | Availability zone; must belong to `region` and be the zone CAA creates PodVMs in. Omit it with `WaitForFirstConsumer` (see below) | `us-south-1` |
 | `resourceGroup` | Resource group ID (required) | |
 | `iops` | IOPS, for `custom` and `sdp` only | `3000` |
 | `throughput` | Bandwidth in Mbps, for `sdp` only | `2000` |
@@ -244,6 +261,10 @@ kubectl apply -f deploy/storageclass-ibmcloud.yaml
 
 `ibmProfile`, `ibmRegion`, `ibmZone`, `ibmResourceGroup` and `ibmIops` are
 accepted as fallbacks for the matching keys.
+
+On a multi-zone cluster, set `volumeBindingMode: WaitForFirstConsumer` on the
+StorageClass and omit `zone`. The volume is then created in the zone of the
+node the pod is scheduled to.
 
 Requested sizes are rounded up to a whole GiB. The minimum is 10 GiB, or 1 GiB
 for the `sdp` profile.
@@ -335,7 +356,8 @@ spec:
       claimName: test-pvc
 ```
 
-For IBM Cloud VPC, request at least `10Gi` unless the StorageClass uses the `sdp` profile.
+For IBM Cloud VPC, requests smaller than `10Gi` are raised to `10Gi`, unless the
+StorageClass uses the `sdp` profile.
 
 ## Adding a New Provider
 
