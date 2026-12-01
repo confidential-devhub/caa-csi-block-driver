@@ -205,8 +205,11 @@ func (ns *nodeServer) NodePublishVolume(_ context.Context, req *csi.NodePublishV
 	if attrib["cloud-volume-path"] == "" {
 		attrib["cloud-volume-path"] = devicePath
 	}
+	// StorageClass params reach VolumeContext too, so only the pod's group may set ownership
 	if gid := req.GetVolumeCapability().GetMount().GetVolumeMountGroup(); gid != "" {
 		attrib[fsGroupMetadataKey] = gid
+	} else {
+		delete(attrib, fsGroupMetadataKey)
 	}
 
 	info := mountInfoJSON{

@@ -54,7 +54,7 @@ func TestParseKataVolumeStats(t *testing.T) {
 }
 
 func TestNodePublishVolume(t *testing.T) {
-	publish := func(t *testing.T, mount *csi.VolumeCapability_MountVolume) mountInfoJSON {
+	publish := func(t *testing.T, mount *csi.VolumeCapability_MountVolume, volumeContext map[string]string) mountInfoJSON {
 		t.Helper()
 		rootDir := t.TempDir()
 		t.Setenv("KATA_DIRECT_VOLUME_ROOT_PATH", rootDir)
@@ -67,6 +67,7 @@ func TestNodePublishVolume(t *testing.T) {
 			VolumeCapability: &csi.VolumeCapability{
 				AccessType: &csi.VolumeCapability_Mount{Mount: mount},
 			},
+			VolumeContext: volumeContext,
 		})
 		if err != nil {
 			t.Fatalf("NodePublishVolume() error = %v", err)
@@ -84,14 +85,14 @@ func TestNodePublishVolume(t *testing.T) {
 	}
 
 	t.Run("records the pod fsGroup for the pod VM", func(t *testing.T) {
-		info := publish(t, &csi.VolumeCapability_MountVolume{FsType: "ext4", VolumeMountGroup: "2000"})
+		info := publish(t, &csi.VolumeCapability_MountVolume{FsType: "ext4", VolumeMountGroup: "2000"}, nil)
 		if got := info.Metadata["fsGroup"]; got != "2000" {
 			t.Fatalf("metadata fsGroup = %q, want %q", got, "2000")
 		}
 	})
 
-	t.Run("omits fsGroup when the pod sets none", func(t *testing.T) {
-		info := publish(t, &csi.VolumeCapability_MountVolume{FsType: "ext4"})
+	t.Run("drops a StorageClass fsGroup when the pod sets none", func(t *testing.T) {
+		info := publish(t, &csi.VolumeCapability_MountVolume{FsType: "ext4"}, map[string]string{"fsGroup": "3000"})
 		if got, ok := info.Metadata["fsGroup"]; ok {
 			t.Fatalf("metadata fsGroup = %q, want it unset", got)
 		}
