@@ -198,6 +198,10 @@ Snapshot lifecycle is supported via the `VolumeSnapshotter` interface:
   `DiskCreateOptionCopy`; `DeleteSnapshot` →
   `snapshotsClient.BeginDelete`; `ListSnapshots` →
   `snapshotsClient.NewListByResourceGroupPager` filtered by tag.
+- **IBM Cloud**: `CreateSnapshot` → VPC `CreateSnapshot`, named after the CSI
+  snapshot; `DeleteSnapshot` → VPC `DeleteSnapshot` by snapshot ID, only for
+  snapshots of volumes this driver owns; `ListSnapshots` → VPC snapshot list
+  filtered by source volume or resource group.
 
 ---
 
