@@ -90,6 +90,31 @@ func TestRequestedFsType(t *testing.T) {
 	}
 }
 
+func TestRequestedFsTypeByProvider(t *testing.T) {
+	mount := func(fsType string) *csi.VolumeCapability {
+		return &csi.VolumeCapability{
+			AccessType: &csi.VolumeCapability_Mount{
+				Mount: &csi.VolumeCapability_MountVolume{FsType: fsType},
+			},
+		}
+	}
+	for _, tc := range []struct{ provider, requested, want string }{
+		{"ibmcloud", "xfs", "xfs"},
+		{"aws", "xfs", "xfs"},
+		// Anything other than xfs is recorded as ext4, as before xfs support.
+		{"ibmcloud", "", "ext4"},
+		{"ibmcloud", "ext4", "ext4"},
+		{"aws", "ext3", "ext4"},
+		// libvirt disks are formatted as ext4 on the host, whatever was requested.
+		{"libvirt", "xfs", "ext4"},
+	} {
+		got := requestedFsType(mount(tc.requested), map[string]string{"cloudProvider": tc.provider})
+		if got != tc.want {
+			t.Errorf("%s requesting %q: got %q, want %q", tc.provider, tc.requested, got, tc.want)
+		}
+	}
+}
+
 // writeMountInfoDir creates a base64-encoded dir under rootDir with a
 // mountInfo.json inside it. Returns the dir path.
 func writeMountInfoDir(t *testing.T, rootDir, targetPath string, info *mountInfoJSON) string {

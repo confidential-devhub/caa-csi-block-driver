@@ -414,26 +414,6 @@ func (p *IBMCloudProvider) createVolume(ctx context.Context, volumeID string, si
 	return info, nil
 }
 
-func volumeContentSource(vol *provider.Volume) (snapID string, srcVolID string) {
-	if vol == nil {
-		return "", ""
-	}
-	for _, tag := range vol.Tags {
-		if strings.HasPrefix(tag, sourceSnapshotTagPrefix) {
-			snapID = strings.TrimPrefix(tag, sourceSnapshotTagPrefix)
-		} else if strings.HasPrefix(tag, sourceVolumeTagPrefix) {
-			srcVolID = strings.TrimPrefix(tag, sourceVolumeTagPrefix)
-		}
-	}
-	if srcVolID != "" {
-		return "", srcVolID
-	}
-	if snapID == "" && vol.SnapshotID != "" {
-		snapID = vol.SnapshotID
-	}
-	return snapID, ""
-}
-
 // existingVolumeInfo returns the already-provisioned volume for volumeID, or
 // nil, nil if it does not exist. It verifies that the volume matches the requested
 // capacity, configuration, and content source (snapshot or cloned volume).
@@ -448,7 +428,19 @@ func (p *IBMCloudProvider) existingVolumeInfo(ctx context.Context, volumeID stri
 	if err := p.checkOwnedVolume(vol, volumeID); err != nil {
 		return nil, err
 	}
-	actualSnapID, actualSrcVolID := volumeContentSource(vol)
+	// The source is recorded in tags; a clone's source volume wins over its
+	// temporary snapshot.
+	actualSnapID, actualSrcVolID := vol.SnapshotID, ""
+	for _, tag := range vol.Tags {
+		if strings.HasPrefix(tag, sourceSnapshotTagPrefix) {
+			actualSnapID = strings.TrimPrefix(tag, sourceSnapshotTagPrefix)
+		} else if strings.HasPrefix(tag, sourceVolumeTagPrefix) {
+			actualSrcVolID = strings.TrimPrefix(tag, sourceVolumeTagPrefix)
+		}
+	}
+	if actualSrcVolID != "" {
+		actualSnapID = ""
+	}
 	if actualSnapID != expectedSnapshotID || actualSrcVolID != expectedSourceVolumeID {
 		return nil, fmt.Errorf("%w: volume %s exists with incompatible content source", caaProvider.ErrVolumeAlreadyExists, volumeID)
 	}
@@ -845,16 +837,27 @@ func (p *IBMCloudProvider) CreateSnapshot(ctx context.Context, volumeID, snapsho
 	return snapshotInfo(snap, volumeID), nil
 }
 
-// DeleteSnapshot deletes a snapshot by CSI snapshot name or native ID.
-// A snapshot that does not exist is not an error.
+// DeleteSnapshot deletes a snapshot by native ID, never by name, and only if
+// this driver owns it. A snapshot that does not exist is not an error.
 func (p *IBMCloudProvider) DeleteSnapshot(ctx context.Context, snapshotID string) error {
-	snap, err := p.resolveSnapshot(ctx, snapshotID)
+	snap, err := p.snapshotByID(snapshotID)
 	if err != nil {
 		return fmt.Errorf("failed to look up snapshot %s for deletion: %w", snapshotID, err)
 	}
 	if snap == nil {
 		logger.Printf("Snapshot %s not found, nothing to delete (idempotent)", snapshotID)
 		return nil
+	}
+	// Snapshots cannot be tagged, so ownership is read from the source volume.
+	// A deleted source volume passes.
+	if snap.VolumeID != "" {
+		vol, err := p.session.GetVolume(snap.VolumeID)
+		if err != nil && !isNotFound(err) {
+			return fmt.Errorf("checking the source volume of snapshot %s: %w", snapshotID, err)
+		}
+		if err == nil && vol != nil && ownerName(vol) == "" {
+			return fmt.Errorf("%w: snapshot %s was not created by this driver", caaProvider.ErrInvalidParameters, snapshotID)
+		}
 	}
 
 	logger.Printf("Deleting IBM VPC snapshot %s (vpc-id=%s)", snapshotID, snap.SnapshotID)
@@ -910,7 +913,13 @@ func (p *IBMCloudProvider) ListSnapshots(ctx context.Context, volumeID string) (
 // FindSnapshot looks up a snapshot by CSI snapshot name or native ID.
 // Returns nil, nil if the snapshot does not exist.
 func (p *IBMCloudProvider) FindSnapshot(ctx context.Context, snapshotID string) (*caaProvider.SnapshotInfo, error) {
-	snap, err := p.resolveSnapshot(ctx, snapshotID)
+	if snapshotID == "" {
+		return nil, fmt.Errorf("%w: empty snapshot ID", caaProvider.ErrInvalidParameters)
+	}
+	snap, err := p.findSnapshotByName(ctx, snapshotID)
+	if err == nil && snap == nil {
+		snap, err = p.snapshotByID(snapshotID)
+	}
 	if err != nil || snap == nil {
 		return nil, err
 	}
@@ -930,11 +939,20 @@ func (p *IBMCloudProvider) CreateVolumeFromSnapshot(ctx context.Context, volumeI
 	if err != nil {
 		return nil, err
 	}
-	sourceSnapshotID, err := p.restorableSnapshotID(ctx, snapshotID, allocated)
+	snap, err := p.snapshotByID(snapshotID)
 	if err != nil {
 		return nil, err
 	}
-	return p.createVolume(ctx, volumeID, sizeBytes, sourceSnapshotID, "")
+	if snap == nil {
+		return nil, fmt.Errorf("snapshot %s not found", snapshotID)
+	}
+	if !snap.ReadyToUse {
+		return nil, fmt.Errorf("IBM snapshot %s is not ready; retry later", snap.SnapshotID)
+	}
+	if snap.SnapshotSize > allocated {
+		return nil, fmt.Errorf("%w: volume size is smaller than snapshot %s", caaProvider.ErrInvalidParameters, snap.SnapshotID)
+	}
+	return p.createVolume(ctx, volumeID, sizeBytes, snap.SnapshotID, "")
 }
 
 // CreateVolumeFromVolume clones a volume by taking a temporary snapshot of the
@@ -1013,49 +1031,26 @@ func (p *IBMCloudProvider) waitSnapshotReady(ctx context.Context, nativeID strin
 	}
 }
 
-// restorableSnapshotID resolves ref and verifies it can seed a volume of the given size.
-func (p *IBMCloudProvider) restorableSnapshotID(ctx context.Context, ref string, allocated int64) (string, error) {
-	snap, err := p.resolveSnapshot(ctx, ref)
-	if err != nil {
-		return "", err
-	}
-	if snap == nil {
-		return "", fmt.Errorf("snapshot %s not found", ref)
-	}
-	if !snap.ReadyToUse {
-		return "", fmt.Errorf("IBM snapshot %s is not ready; retry later", snap.SnapshotID)
-	}
-	if snap.SnapshotSize > allocated {
-		return "", fmt.Errorf("%w: volume size is smaller than snapshot %s", caaProvider.ErrInvalidParameters, snap.SnapshotID)
-	}
-	return snap.SnapshotID, nil
-}
-
 // prefix of the form r<digits>- (e.g. "r006-", "r010-").
 var ibmNativeIDRegexp = regexp.MustCompile(`^r\d+-`)
 
-// resolveSnapshot finds a snapshot by CSI name first, then by native ID.
-// Returns nil, nil if neither exists.
-func (p *IBMCloudProvider) resolveSnapshot(ctx context.Context, ref string) (*provider.Snapshot, error) {
-	if ref == "" {
+// snapshotByID returns the snapshot with native ID id, or nil, nil if there is none.
+func (p *IBMCloudProvider) snapshotByID(id string) (*provider.Snapshot, error) {
+	if id == "" {
 		return nil, fmt.Errorf("%w: empty snapshot ID", caaProvider.ErrInvalidParameters)
 	}
-	snap, err := p.findSnapshotByName(ctx, ref)
-	if err != nil || snap != nil {
-		return snap, err
-	}
-	// Only call GetSnapshot when ref is a IBM resourceID.
-	if !ibmNativeIDRegexp.MatchString(ref) {
+	// Only call GetSnapshot when id is a IBM resourceID.
+	if !ibmNativeIDRegexp.MatchString(id) {
 		return nil, nil
 	}
 	// The SDK reports every GetSnapshot failure as "snapshot ID not found";
 	// only the embedded backend error distinguishes a real absence.
-	snap, err = p.session.GetSnapshot(ref)
+	snap, err := p.session.GetSnapshot(id)
 	if err != nil {
 		if isNotFound(err) {
 			return nil, nil
 		}
-		return nil, fmt.Errorf("looking up IBM snapshot %s: %w", ref, err)
+		return nil, fmt.Errorf("looking up IBM snapshot %s: %w", id, err)
 	}
 	return snap, nil
 }
@@ -1116,20 +1111,26 @@ func (p *IBMCloudProvider) sourceVolumeName(nativeID string, cache map[string]st
 	vol, err := p.session.GetVolume(nativeID)
 	switch {
 	case err == nil && vol != nil:
-		for _, tag := range vol.Tags {
-			if strings.HasPrefix(tag, ownershipTagPrefix) {
-				if name != "" {
-					name = "" // ambiguous ownership
-					break
-				}
-				name = strings.TrimPrefix(tag, ownershipTagPrefix)
-			}
-		}
+		name = ownerName(vol)
 	case err != nil && !isNotFound(err):
 		return "", fmt.Errorf("resolving snapshot source volume %s: %w", nativeID, err)
 	}
 	cache[nativeID] = name
 	return name, nil
+}
+
+// ownerName returns the CSI volume name from vol's ownership tag, or "" if none or several.
+func ownerName(vol *provider.Volume) string {
+	name := ""
+	for _, tag := range vol.Tags {
+		if strings.HasPrefix(tag, ownershipTagPrefix) {
+			if name != "" {
+				return "" // ambiguous ownership
+			}
+			name = strings.TrimPrefix(tag, ownershipTagPrefix)
+		}
+	}
+	return name
 }
 
 func snapshotInfo(snap *provider.Snapshot, sourceVolumeName string) *caaProvider.SnapshotInfo {
