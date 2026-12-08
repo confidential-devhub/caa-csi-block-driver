@@ -67,6 +67,19 @@ type nodeServer struct {
 	topo    *csi.Topology
 }
 
+// requestedFsType returns xfs when it is requested, otherwise ext4. libvirt is
+// always ext4; it formats disks itself.
+func requestedFsType(capability *csi.VolumeCapability, volumeContext map[string]string) string {
+	fsType := strings.TrimSpace(volumeContext["csi.storage.k8s.io/fstype"])
+	if v := strings.TrimSpace(capability.GetMount().GetFsType()); v != "" {
+		fsType = v
+	}
+	if fsType == "xfs" && volumeContext["cloudProvider"] != "libvirt" {
+		return "xfs"
+	}
+	return "ext4"
+}
+
 func newNodeServer(nodeID string) *nodeServer {
 	ns := &nodeServer{
 		nodeID:  nodeID,
@@ -215,7 +228,7 @@ func (ns *nodeServer) NodePublishVolume(_ context.Context, req *csi.NodePublishV
 	info := mountInfoJSON{
 		VolumeType: "directvol",
 		Device:     devicePath,
-		FsType:     "ext4",
+		FsType:     requestedFsType(req.GetVolumeCapability(), attrib),
 		Metadata:   attrib,
 	}
 
